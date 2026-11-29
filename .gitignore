@@ -1,0 +1,7 @@
+# Build output
+*.exe
+*.pdb
+
+# OS files
+.DS_Store
+Thumbs.db
