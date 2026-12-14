@@ -118,16 +118,27 @@ namespace MouseMacros
             }
         }
 
-        static int Exec(string args)
+        static int Exec(string args) { string o; return Exec(args, out o); }
+        static int Exec(string args, out string output)
         {
             var psi = new ProcessStartInfo("schtasks.exe", args)
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             using (var p = Process.Start(psi))
             {
-                p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
+                output = p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
                 p.WaitForExit();
                 return p.ExitCode;
             }
+        }
+
+        // Does the admin task already launch this exe with the wanted trigger? (Avoid re-registering it at every start.)
+        public static bool TaskUpToDate(bool atLogon)
+        {
+            string xml;
+            if (Exec("/query /tn " + TaskName + " /xml", out xml) != 0) return false;
+            bool pathOk = xml.IndexOf(SecurityElement.Escape(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase) >= 0;
+            bool trigOk = (xml.IndexOf("<LogonTrigger>", StringComparison.OrdinalIgnoreCase) >= 0) == atLogon;
+            return pathOk && trigOk;
         }
 
         public static bool TaskExists() { return Exec("/query /tn " + TaskName) == 0; }
@@ -213,6 +224,15 @@ namespace MouseMacros
         [DllImport("user32.dll")] public static extern bool ChangeWindowMessageFilterEx(IntPtr h, uint msg, uint action, IntPtr info);
         public static readonly IntPtr HWND_MESSAGE = new IntPtr(-3);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+        [DllImport("user32.dll")] public static extern int GetMessage(out MSG m, IntPtr h, uint min, uint max);
+        [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG m);
+        [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG m);
+        [DllImport("user32.dll")] public static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] public static extern UIntPtr SetTimer(IntPtr h, IntPtr id, uint ms, IntPtr fn);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+
         public const uint SPI_GETMOUSE = 0x03, SPI_SETMOUSE = 0x04, SPI_GETMOUSESPEED = 0x70, SPI_SETMOUSESPEED = 0x71,
                           SPI_GETWHEELSCROLLLINES = 0x68, SPI_SETWHEELSCROLLLINES = 0x69, SPIF_UPDATE_SEND = 0x03;
     }
@@ -244,6 +264,32 @@ namespace MouseMacros
         }
     }
 
+    // ================================================================ small rolling log (%APPDATA%\MouseMacros\log.txt)
+    static class Log
+    {
+        static readonly object gate = new object();
+        public static string FilePath { get { return Path.Combine(Path.GetDirectoryName(Config.FilePath), "log.txt"); } }
+        public static void Write(string line)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                    var fi = new FileInfo(FilePath);
+                    if (fi.Exists && fi.Length > 256 * 1024)
+                    {
+                        var old = Path.Combine(fi.DirectoryName, "log.old.txt");
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(FilePath, old);
+                    }
+                    File.AppendAllText(FilePath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line + Environment.NewLine);
+                }
+            }
+            catch { }
+        }
+    }
+
     // ================================================================ key sending
     static class KeySender
     {
@@ -251,6 +297,8 @@ namespace MouseMacros
             Keys.Insert, Keys.Delete, Keys.Home, Keys.End, Keys.PageUp, Keys.PageDown,
             Keys.Left, Keys.Right, Keys.Up, Keys.Down, Keys.NumLock, Keys.RControlKey, Keys.RMenu,
             Keys.LWin, Keys.RWin, Keys.Apps, Keys.Divide, Keys.PrintScreen };
+
+        static int lastBlockedLog = -120000;
 
         static Native.INPUT Make(Keys k, bool up)
         {
@@ -264,7 +312,11 @@ namespace MouseMacros
         static void Send(Keys k, bool up)
         {
             var arr = new[] { Make(k, up) };
-            Native.SendInput(1, arr, Marshal.SizeOf(typeof(Native.INPUT)));
+            if (Native.SendInput(1, arr, Marshal.SizeOf(typeof(Native.INPUT))) == 0 && Environment.TickCount - lastBlockedLog > 60000)
+            {
+                lastBlockedLog = Environment.TickCount;
+                Log.Write("SendInput blocked (error " + Marshal.GetLastWin32Error() + ") - foreground window is probably elevated or a secure desktop");
+            }
             Thread.Sleep(4);
         }
 
@@ -290,25 +342,78 @@ namespace MouseMacros
     }
 
     // ================================================================ mouse hook
+    // Windows silently removes a low-level hook whose callback is ever too slow (system load, resume from
+    // sleep, a busy UI thread). So the hook lives on its own high-priority thread that does nothing else,
+    // and a watchdog re-installs it every few seconds and after resume / unlock.
     static class MouseHook
     {
         static IntPtr hook = IntPtr.Zero;
         static Native.HookProc proc = Callback; // keep delegate alive
         static readonly BlockingCollection<Binding> queue = new BlockingCollection<Binding>();
+        static uint hookThreadId;
+        const uint WM_TIMER = 0x0113, WM_QUIT = 0x0012, WM_APP_REHOOK = 0x8001;
+        const uint RehookMs = 10000;
         public static Config Config;
-        public static event Action<string> ButtonSeen; // raised on the UI thread
-        public static Func<bool> Inspecting;
+        public static SynchronizationContext Ui;
+        public static event Action<string> ButtonSeen;   // delivered on the UI thread
+        public static volatile bool Inspecting;           // settings window focused
 
         public static void Start()
         {
-            var worker = new Thread(() => { foreach (var b in queue.GetConsumingEnumerable()) { try { KeySender.Play(b); } catch { } } });
-            worker.IsBackground = true; worker.Start();
-            hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, proc, Native.GetModuleHandle(null), 0);
-            if (hook == IntPtr.Zero) MessageBox.Show("Could not install mouse hook (error " + Marshal.GetLastWin32Error() + ").", "MouseMacros");
+            var worker = new Thread(() => { foreach (var b in queue.GetConsumingEnumerable()) { try { KeySender.Play(b); } catch (Exception ex) { Log.Write("macro failed: " + ex.Message); } } });
+            worker.IsBackground = true; worker.Name = "macro-player"; worker.Start();
+
+            var ready = new ManualResetEvent(false);
+            var t = new Thread(() =>
+            {
+                hookThreadId = Native.GetCurrentThreadId();
+                Install("start");
+                Native.SetTimer(IntPtr.Zero, IntPtr.Zero, RehookMs, IntPtr.Zero);
+                ready.Set();
+                Native.MSG m;
+                while (Native.GetMessage(out m, IntPtr.Zero, 0, 0) > 0)
+                {
+                    if (m.message == WM_TIMER && m.hwnd == IntPtr.Zero) Install(null);
+                    else if (m.message == WM_APP_REHOOK) Install("requested");
+                    else { Native.TranslateMessage(ref m); Native.DispatchMessage(ref m); }
+                }
+                if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+            });
+            t.IsBackground = true; t.Name = "mouse-hook"; t.Priority = ThreadPriority.Highest;
+            t.Start();
+            ready.WaitOne(5000);
+
+            SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == PowerModes.Resume) Rehook("resume from sleep"); };
+            SystemEvents.SessionSwitch += (s, e) =>
+            {
+                if (e.Reason == SessionSwitchReason.SessionUnlock || e.Reason == SessionSwitchReason.ConsoleConnect) Rehook("session " + e.Reason);
+            };
         }
-        public static void Stop() { if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+
+        public static void Rehook(string why)
+        {
+            if (hookThreadId != 0) Native.PostThreadMessage(hookThreadId, WM_APP_REHOOK, IntPtr.Zero, IntPtr.Zero);
+            Log.Write("rehook requested: " + why);
+        }
+        public static void Stop() { if (hookThreadId != 0) Native.PostThreadMessage(hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero); }
+
+        // Runs on the hook thread.
+        static void Install(string why)
+        {
+            if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+            hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, proc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero) Log.Write("SetWindowsHookEx failed, error " + Marshal.GetLastWin32Error());
+            else if (why != null) Log.Write("hook installed (" + why + ")");
+        }
 
         static IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            try { return Handle(nCode, wParam, lParam); }
+            catch { return Native.CallNextHookEx(hook, nCode, wParam, lParam); }
+        }
+
+        static IntPtr Handle(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0)
             {
@@ -325,14 +430,15 @@ namespace MouseMacros
                     }
                     if (btn != null)
                     {
-                        if (down && ButtonSeen != null) ButtonSeen(btn);
+                        var seen = ButtonSeen; var ui = Ui;
+                        if (down && seen != null && ui != null) { var name = btn; ui.Post(_ => seen(name), null); }
                         var cfg = Config;
                         if (cfg != null && cfg.Enabled)
                         {
                             var b = cfg.Get(btn);
                             if (b.Action == "Disabled") return (IntPtr)1;
                             // Settings window focused: the button only selects itself there, no macro.
-                            if (b.Action == "Keys" && Inspecting != null && Inspecting()) return (IntPtr)1;
+                            if (b.Action == "Keys" && Inspecting) return (IntPtr)1;
                             if (b.Action == "Keys" && !string.IsNullOrEmpty(b.Key))
                             {
                                 if (down) queue.Add(b);
@@ -671,9 +777,10 @@ namespace MouseMacros
             if (!created) return;
 
             try { Native.SetProcessDPIAware(); } catch { }
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); // before any window exists
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            ui = new WindowsFormsSynchronizationContext();
+            ui =new WindowsFormsSynchronizationContext();
             SynchronizationContext.SetSynchronizationContext(ui);
 
             using (var sg = Graphics.FromHwnd(IntPtr.Zero)) Theme.Scale = sg.DpiX / 96f * Theme.Zoom;
@@ -699,13 +806,19 @@ namespace MouseMacros
                 Application.Run(f);
                 return;
             }
+            Application.ThreadException += (s, e) => Log.Write("UI exception: " + e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => Log.Write("FATAL: " + e.ExceptionObject);
+            Log.Write("started " + Application.ProductVersion + (Startup.IsAdmin() ? " (admin)" : " (standard)") + " args: " + string.Join(" ", args));
             ipc = new Ipc();
-            MouseHook.Inspecting = () => settings != null && !settings.IsDisposed && Form.ActiveForm == settings;
 
             // Keep startup entries pointing at the current exe location (e.g. after moving the folder).
             try
             {
-                if (cfg.RunAsAdmin && Startup.IsAdmin()) Startup.InstallTask(cfg.StartWithWindows, WindowsIdentity.GetCurrent().Name);
+                if (cfg.RunAsAdmin && Startup.IsAdmin() && !Startup.TaskUpToDate(cfg.StartWithWindows))
+                {
+                    Startup.InstallTask(cfg.StartWithWindows, WindowsIdentity.GetCurrent().Name);
+                    Log.Write("admin task re-registered for " + Application.ExecutablePath);
+                }
                 else if (!cfg.RunAsAdmin) Startup.SetRunKey(cfg.StartWithWindows);
             }
             catch { }
@@ -727,6 +840,7 @@ namespace MouseMacros
             Refresh();
 
             MouseHook.Config = cfg;
+            MouseHook.Ui = ui;
             MouseHook.Start();
 
             devTimer = new System.Threading.Timer(_ => RefreshDevice(), null, 1500, 5 * 60 * 1000);

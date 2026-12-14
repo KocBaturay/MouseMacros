@@ -759,7 +759,8 @@ namespace MouseMacros
             devHandler = info => { if (IsHandleCreated) BeginInvoke((Action)(() => { device.Info = info; device.Invalidate(); })); };
             App.DeviceUpdated += devHandler;
 
-            Activated += (s, e) => SyncToggles();
+            Activated += (s, e) => { MouseHook.Inspecting = true; SyncToggles(); };
+            Deactivate += (s, e) => MouseHook.Inspecting = false;
             Shown += (s, e) => ActiveControl = null; // don't start with the key box listening
             LoadBinding(art.Selected);
         }
@@ -849,6 +850,7 @@ namespace MouseMacros
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            MouseHook.Inspecting = false;
             MouseHook.ButtonSeen -= seenHandler;
             App.DeviceUpdated -= devHandler;
             base.OnFormClosed(e);
